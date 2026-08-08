@@ -1,411 +1,208 @@
-#pragma warning(disable:4996)
-#include<stdio.h>
-#include <string.h>
-#include <memory.h>
 #include "lex.h"
-#include <algorithm>
-using namespace std;
 
-struct Vartab Tab[100];
-int cnt = 0;//结构体数组下标
-char Text[100000] = { "/0" };//文本
-int len;//文本长度
-extern int p;
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
 
-void error(int t) {
-	if (t == 0)
-		printf("词法错误: %s %s\n",Tab[p-1].var,Tab[p].var);
-	else if (t == 1) {
-		printf("语法错误: %s %s\n",Tab[p-1].var,Tab[p].var);
-	}
-	else
-		printf("其他错误\n");
-	//exit(0);
+static std::string readFile(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("cannot open input file: " + path);
+    }
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
-void delete_nono(int p) {
-	char Txtmp[100000] = { "/0" };
-	int k = 0;
-	int i = 0;
-	for (i = 0, k = 0; i < p; i++) {
-		if (Text[i] == '/' && Text[i + 1] == '/') {
-			for (int j = i; j < p; j++) {
-				if (Text[j] == '\n') {
-					i = j;//检测到匹配的注释，删除这一行，从注释后开始赋值
-					break;
-				}
-			}
-		}
-		else if (Text[i] == '/' && Text[i + 1] == '*') {
-			for (int j = i; j < p; j++) {
-				if (Text[j] == '*' && Text[j + 1] == '/') {
-					i = j + 2;//检测到匹配的注释，从注释后开始赋值
-					break;
-				}
-			}
-		}
-		else if (Text[i] == '\n' || Text[i] == '\t' || Text[i] == '\v' || Text[i] == '\r' || Text[i] == ' ') {
-			while (Text[i] == '\n' || Text[i] == '\t' || Text[i] == '\v' || Text[i] == '\r' || Text[i + 1] == ' ') {
-				if (Text[i + 1] != '\n' && Text[i + 1] != '\t' && Text[i + 1] != '\v' && Text[i + 1] != '\r' && Text[i + 1] != ' ')
-					break;
-				i++;
-			}//消除多个tab或者换行等多余符号
-			if (k > 0) {
-				if (Txtmp[k - 1] != ' ') {
-					Txtmp[k] = ' ';
-					k++;
-				}
-			}//消除多个空格
-		}
-		else {
-			if (Text[i] >= 'A' && Text[i] <= 'Z')
-				Txtmp[k] = Text[i] + 32;
-			else
-				Txtmp[k] = Text[i];
-			k++;
-		}
-	}
-	if (k > 0)
-		Txtmp[k - 1] = '\0';
-	len = strlen(Txtmp);
-	strcpy(Text, Txtmp);
-	printf("过滤之后的程序:\n%s\n", Text);
-}
-bool isletter(char ch) {
-	if (ch >= 'a' && ch <= 'z')
-		return true;
-	else
-		return false;
-}
-//判断是否是关键字或者变量
-
-bool digit(char ch) {
-	if (ch <= '9' && ch >= '0')
-		return true;
-	else
-		return false;
+const char* tokenKindName(TokenKind kind) {
+    switch (kind) {
+    case TokenKind::End: return "End";
+    case TokenKind::Identifier: return "Identifier";
+    case TokenKind::Number: return "Number";
+    case TokenKind::KwInt: return "KwInt";
+    case TokenKind::KwReturn: return "KwReturn";
+    case TokenKind::KwIf: return "KwIf";
+    case TokenKind::KwElse: return "KwElse";
+    case TokenKind::KwWhile: return "KwWhile";
+    case TokenKind::LParen: return "LParen";
+    case TokenKind::RParen: return "RParen";
+    case TokenKind::LBrace: return "LBrace";
+    case TokenKind::RBrace: return "RBrace";
+    case TokenKind::Semicolon: return "Semicolon";
+    case TokenKind::Comma: return "Comma";
+    case TokenKind::Plus: return "Plus";
+    case TokenKind::Minus: return "Minus";
+    case TokenKind::Star: return "Star";
+    case TokenKind::Slash: return "Slash";
+    case TokenKind::Percent: return "Percent";
+    case TokenKind::Assign: return "Assign";
+    case TokenKind::Equal: return "Equal";
+    case TokenKind::NotEqual: return "NotEqual";
+    case TokenKind::Less: return "Less";
+    case TokenKind::LessEqual: return "LessEqual";
+    case TokenKind::Greater: return "Greater";
+    case TokenKind::GreaterEqual: return "GreaterEqual";
+    }
+    return "Unknown";
 }
 
-bool IDs(char ch) {
-	if (digit(ch) || isletter(ch)||ch=='_')
-		return true;
-	else
-		return false;
+std::vector<Token> lexSource(const std::string& source) {
+    std::vector<Token> tokens;
+    int line = 1;
+    int column = 1;
+    std::size_t i = 0;
+
+    auto push = [&](TokenKind kind, const std::string& text, int tokenLine, int tokenColumn) {
+        tokens.push_back(Token{kind, text, tokenLine, tokenColumn});
+    };
+
+    while (i < source.size()) {
+        char c = source[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            ++i;
+            ++column;
+            continue;
+        }
+        if (c == '\n') {
+            ++i;
+            ++line;
+            column = 1;
+            continue;
+        }
+        if (c == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+            i += 2;
+            column += 2;
+            while (i < source.size() && source[i] != '\n') {
+                ++i;
+                ++column;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+            i += 2;
+            column += 2;
+            bool closed = false;
+            while (i + 1 < source.size()) {
+                if (source[i] == '*' && source[i + 1] == '/') {
+                    i += 2;
+                    column += 2;
+                    closed = true;
+                    break;
+                }
+                if (source[i] == '\n') {
+                    ++line;
+                    column = 1;
+                } else {
+                    ++column;
+                }
+                ++i;
+            }
+            if (!closed) {
+                throw std::runtime_error("unterminated block comment");
+            }
+            continue;
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+            int tokenLine = line;
+            int tokenColumn = column;
+            std::size_t start = i;
+            while (i < source.size() && ((source[i] >= 'a' && source[i] <= 'z') ||
+                   (source[i] >= 'A' && source[i] <= 'Z') || (source[i] >= '0' && source[i] <= '9') || source[i] == '_')) {
+                ++i;
+                ++column;
+            }
+            std::string text = source.substr(start, i - start);
+            if (text == "int") push(TokenKind::KwInt, text, tokenLine, tokenColumn);
+            else if (text == "return") push(TokenKind::KwReturn, text, tokenLine, tokenColumn);
+            else if (text == "if") push(TokenKind::KwIf, text, tokenLine, tokenColumn);
+            else if (text == "else") push(TokenKind::KwElse, text, tokenLine, tokenColumn);
+            else if (text == "while") push(TokenKind::KwWhile, text, tokenLine, tokenColumn);
+            else push(TokenKind::Identifier, text, tokenLine, tokenColumn);
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            int tokenLine = line;
+            int tokenColumn = column;
+            std::size_t start = i;
+            while (i < source.size() && source[i] >= '0' && source[i] <= '9') {
+                ++i;
+                ++column;
+            }
+            push(TokenKind::Number, source.substr(start, i - start), tokenLine, tokenColumn);
+            continue;
+        }
+
+        int tokenLine = line;
+        int tokenColumn = column;
+        auto two = [&](char expected, TokenKind twoKind, TokenKind oneKind, const char* oneText) {
+            if (i + 1 < source.size() && source[i + 1] == expected) {
+                push(twoKind, source.substr(i, 2), tokenLine, tokenColumn);
+                i += 2;
+                column += 2;
+            } else {
+                push(oneKind, oneText, tokenLine, tokenColumn);
+                ++i;
+                ++column;
+            }
+        };
+
+        switch (c) {
+        case '(': push(TokenKind::LParen, "(", tokenLine, tokenColumn); ++i; ++column; break;
+        case ')': push(TokenKind::RParen, ")", tokenLine, tokenColumn); ++i; ++column; break;
+        case '{': push(TokenKind::LBrace, "{", tokenLine, tokenColumn); ++i; ++column; break;
+        case '}': push(TokenKind::RBrace, "}", tokenLine, tokenColumn); ++i; ++column; break;
+        case ';': push(TokenKind::Semicolon, ";", tokenLine, tokenColumn); ++i; ++column; break;
+        case ',': push(TokenKind::Comma, ",", tokenLine, tokenColumn); ++i; ++column; break;
+        case '+': push(TokenKind::Plus, "+", tokenLine, tokenColumn); ++i; ++column; break;
+        case '-': push(TokenKind::Minus, "-", tokenLine, tokenColumn); ++i; ++column; break;
+        case '*': push(TokenKind::Star, "*", tokenLine, tokenColumn); ++i; ++column; break;
+        case '/': push(TokenKind::Slash, "/", tokenLine, tokenColumn); ++i; ++column; break;
+        case '%': push(TokenKind::Percent, "%", tokenLine, tokenColumn); ++i; ++column; break;
+        case '=': two('=', TokenKind::Equal, TokenKind::Assign, "="); break;
+        case '!':
+            if (i + 1 < source.size() && source[i + 1] == '=') {
+                push(TokenKind::NotEqual, "!=", tokenLine, tokenColumn);
+                i += 2;
+                column += 2;
+            } else {
+                throw std::runtime_error("unexpected '!' at " + std::to_string(line) + ":" + std::to_string(column));
+            }
+            break;
+        case '<': two('=', TokenKind::LessEqual, TokenKind::Less, "<"); break;
+        case '>': two('=', TokenKind::GreaterEqual, TokenKind::Greater, ">"); break;
+        default:
+            throw std::runtime_error("unexpected character '" + std::string(1, c) + "' at " + std::to_string(line) + ":" + std::to_string(column));
+        }
+    }
+
+    push(TokenKind::End, "", line, column);
+    return tokens;
 }
 
-void judgeIDorkey(char var[]) {
-	if (strcmp(var, "program")==0) {
-		strcpy(Tab[cnt].var, "program");
-		Tab[cnt].id = Program;
-		cnt++;
-	}
-	else if (strcmp(var, "begin")==0) {
-		strcpy(Tab[cnt].var, "begin");
-		Tab[cnt].id = Begin;
-		cnt++;
-	}
-	else if (strcmp(var, "end")==0) {
-		strcpy(Tab[cnt].var, "end");
-		Tab[cnt].id = End;
-		cnt++;
-	}
-	else if (strcmp(var, "var")==0) {
-		strcpy(Tab[cnt].var, "var");
-		Tab[cnt].id = Var;
-		cnt++;
-	}
-	else if (strcmp(var, "integer")==0) {
-		strcpy(Tab[cnt].var, "integer");
-		Tab[cnt].id = Integer;
-		cnt++;
-	}
-	else if (strcmp(var, "real")==0) {
-		strcpy(Tab[cnt].var, "real");
-		Tab[cnt].id = Real;
-		cnt++;
-	}
-	else if (strcmp(var, "while")==0) {
-		strcpy(Tab[cnt].var, "while");
-		Tab[cnt].id = While;
-		cnt++;
-	}
-	else if (strcmp(var, "do")==0) {
-		strcpy(Tab[cnt].var, "do");
-		Tab[cnt].id = Do;
-		cnt++;
-	}
-	else if (strcmp(var, "if")==0) {
-
-		strcpy(Tab[cnt].var, "if");
-		Tab[cnt].id = If;
-		cnt++;
-	}
-	else if (strcmp(var, "then")==0) {
-		strcpy(Tab[cnt].var, "then");
-		Tab[cnt].id = Then;
-		cnt++;
-	}
-	else if (strcmp(var, "else")==0) {
-		strcpy(Tab[cnt].var, "else");
-		Tab[cnt].id = Else;
-		cnt++;
-	}
-	else if (strcmp(var, "or")==0) {
-		strcpy(Tab[cnt].var, "or");
-		Tab[cnt].id = Or;
-		cnt++;
-	}
-	else if (strcmp(var, "and")==0) {
-		strcpy(Tab[cnt].var, "and");
-		Tab[cnt].id = And;
-		cnt++;
-	}
-	else if (strcmp(var, "not")==0) {
-		strcpy(Tab[cnt].var, "not");
-		Tab[cnt].id = Not;
-		cnt++;
-	}
-	else if (strcmp(var, "for") == 0) {
-		strcpy(Tab[cnt].var, "for");
-		Tab[cnt].id = For;
-		cnt++;
-	}
-	else if (strcmp(var, "to") == 0) {
-		strcpy(Tab[cnt].var, "to");
-		Tab[cnt].id = To;
-		cnt++;
-	}
-	else {
-		strcpy(Tab[cnt].var, var);
-		Tab[cnt].id = Iden;
-		cnt++;
-	}
+void printTokens(const std::vector<Token>& tokens, std::ostream& out) {
+    for (const Token& token : tokens) {
+        if (token.kind == TokenKind::End) {
+            continue;
+        }
+        out << token.line << ':' << token.column << "\t" << tokenKindName(token.kind) << "\t" << token.text << '\n';
+    }
 }
 
-void tokenanalyze(char token[], int k) {
-	char var[200] = { '\0' };
-	int j = 0;
-	int dot = 0;
+int main(int argc, char** argv) {
+    if (argc < 2 || argc > 3) {
+        std::cerr << "usage: mycompiler <input.c> [output.s]\n";
+        return 2;
+    }
 
-	for (int i = 0; i < k; i++) {
- 		if (isletter(token[i])||token[i]=='_') {
-			while (IDs(token[i])) {
-				var[j] = token[i];
-				i++;
-				j++;
-			}
-			judgeIDorkey(var);
-		}
-
-		else if (digit(token[i])) {
-			while (digit(token[i]) || token[i] == '.' && digit(token[i + 1])) {
-				var[j] = token[i];
-				if (token[i] == '.')
-					dot = 1;
-				i++;
-				j++;
-			}
-			if (dot == 1) {
-				strcpy(Tab[cnt].var, var);
-				Tab[cnt].id = RealNo;
-				cnt++;
-			}
-			else
-			{
-				strcpy(Tab[cnt].var, var);
-				Tab[cnt].id = IntNo;
-				cnt++;
-			}
-		}
-		memset(var, '\0', 200);
-		j = 0;
-		switch (token[i])
-		{
-		case '.':
-			strcpy(Tab[cnt].var, ".");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case ',':
-			strcpy(Tab[cnt].var, ",");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case '<':
-			if (token[i + 1] == '=') {
-				strcpy(Tab[cnt].var, "LE");
-				Tab[cnt].id = LE;
-				i++;
-				cnt++;
-			}
-			else {
-				strcpy(Tab[cnt].var, "<");
-				Tab[cnt].id = (int)token[i];
-				cnt++;
-			}
-			break;
-		case '=':
-			strcpy(Tab[cnt].var, "=");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case '>':
-			if (token[i + 1] == '=') {
-				strcpy(Tab[cnt].var, "GE");
-				Tab[cnt].id = GE;
-				i++;
-				cnt++;
-			}
-			else {
-				strcpy(Tab[cnt].var, ">");
-				Tab[cnt].id = (int)token[i];
-				cnt++;
-			}
-			break;
-		case '+':
-			strcpy(Tab[cnt].var, "+");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case '-':
-			strcpy(Tab[cnt].var, "-");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case '*':
-			strcpy(Tab[cnt].var, "*");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case '/':
-			strcpy(Tab[cnt].var, "/");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case '(':
-			strcpy(Tab[cnt].var, "(");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case ')':
-			strcpy(Tab[cnt].var, ")");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case ';':
-			strcpy(Tab[cnt].var, ";");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case ':':
-			strcpy(Tab[cnt].var, ":");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case '!':
-
-			if (token[i + 1] == '=') {
-				strcpy(Tab[cnt].var, "NE");
-				Tab[cnt].id = NE;
-				i++;
-				cnt++;
-			}
-			else {
-				strcpy(Tab[cnt].var, "Not");
-				Tab[cnt].id = Not;
-				cnt++;
-			}
-			break;
-		case '[':
-			strcpy(Tab[cnt].var, "[");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case ']':
-			strcpy(Tab[cnt].var, "]");
-			Tab[cnt].id = (int)token[i];
-			cnt++;
-			break;
-		case ' ':
-			continue;
-		case '\0':
-			break;
-		default:
-			error(0);
-			break;
-		}
-	}
-}
-
-void gettoken() {
-
-	char token[200] = { '\0' };
-	int k = 0;
-
-	for (int i = 0; i < len; i++) {
-		if (Text[i] == ' ')
-			continue;
-		else {
-			while (Text[i] != ' '&&i<len) {
-				token[k] = Text[i];
-				k++;
-				i++;
-			}
-			tokenanalyze(token, k);
-			
-		}
-		memset(token, '\0', 200);
-		k = 0;
-	}
-}
-
-int compare(gent x, gent y) {
-	if (x.No < y.No)
-		return 1;
-	else
-		return 0;
-}
-
-int main()
-{
-	extern int pop;
-	extern int push;
-	//打开测试文件
-	int p = 0;//文件读入指针
-	astnode* root;
-	extern gent gen[200];
-	extern int genoder;
-	FILE* fp = NULL;
-	fp = fopen("C:\\Users\\Administrator\\Documents\\GitHub\\miniPascal-parser\\test\\test_if_then_else.txt", "r");
-	while (!feof(fp))
-		Text[p++] = fgetc(fp);
-	Text[p] = '\0';
-	fclose(fp);
-	len = strlen(Text);
-	printf("%s\n", Text);
-	//删除注释和实现不区分大小写
-	delete_nono(p);
-	gettoken();
-	printf("\n\n*****二元式*****\n\n");
-	for (int i = 0; i < cnt; i++) {
-		printf("(%s,%d)\n", Tab[i].var, Tab[i].id);
-	}
-	root=Prog();
-
-	init2(gen);
-	pop = 10;
-	push = 10;
-	semant(root);
-	sort(gen, gen+genoder, compare);
-	
-	strcpy(gen[genoder].op, "end");
-	strcpy(gen[genoder].opNo1, "-1");
-	strcpy(gen[genoder].opNo2, "-1");
-	strcpy(gen[genoder].result, "end");
-	int i = 0;
-	while (strcmp(gen[i].op, "0") != 0) {
-
-		printf("(%d) (%s, %s, %s, %s)\n",i, gen[i].op, gen[i].opNo1, gen[i].opNo2, gen[i].result);
-		i++;
-	}
+    CompileResult result = compileSource(readFile(argv[1]));
+    if (argc == 3) {
+        std::ofstream output(argv[2]);
+        if (!output) {
+            std::cerr << "cannot open output file: " << argv[2] << '\n';
+            return 1;
+        }
+        output << result.assembly;
+    } else {
+        std::cout << result.assembly;
+    }
+    return 0;
 }

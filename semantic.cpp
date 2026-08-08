@@ -1,345 +1,155 @@
-#define _CRT_NONSTDC_NO_DEPRECATE
-#define _CRT_SECURE_NO_WARNINGS
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
 #include "lex.h"
 
-gent gen[200];
-char Res[20];
-gent nogen[20];
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 
-int notflag = 0;
-int Notmp = -1;
-int genoder = 0;
-int t = 1;
-char T[10];
-char tmp[5] = "T";
+class Generator {
+public:
+    std::string generate(const ProgramNode& program) {
+        out_ << ".intel_syntax noprefix\n";
+        out_ << ".global " << program.function.name << "\n";
+        out_ << program.function.name << ":\n";
+        out_ << "  push rbp\n";
+        out_ << "  mov rbp, rsp\n";
+        collectLocals(program.function.body);
+        stackSize_ = static_cast<int>(locals_.size()) * 8;
+        if (stackSize_ > 0) out_ << "  sub rsp, " << stackSize_ << "\n";
+        emitStatements(program.function.body);
+        out_ << returnLabel_ << ":\n";
+        out_ << "  mov rsp, rbp\n";
+        out_ << "  pop rbp\n";
+        out_ << "  ret\n";
+        out_ << ".section .note.GNU-stack,\"\",@progbits\n";
+        return out_.str();
+    }
 
-void init2(gent gen[200]) {
-	for (int i = 0; i < 200; i++) {
-		gen[i].No = 0;
-		strcpy(gen[i].op, "0");
-		strcpy(gen[i].opNo1, "0");
-		strcpy(gen[i].opNo2, "0");
-		strcpy(gen[i].result, "0");
-	}
+private:
+    void collectLocals(const std::vector<std::unique_ptr<StmtNode>>& statements) {
+        for (const auto& stmt : statements) {
+            if (stmt->kind == "var") {
+                if (locals_.count(stmt->name)) throw std::runtime_error("duplicate variable: " + stmt->name);
+                locals_[stmt->name] = static_cast<int>(locals_.size() + 1) * 8;
+            }
+            collectLocals(stmt->thenBody);
+            collectLocals(stmt->elseBody);
+        }
+    }
+
+    void emitStatements(const std::vector<std::unique_ptr<StmtNode>>& statements) {
+        for (const auto& stmt : statements) emitStatement(*stmt);
+    }
+
+    void emitStatement(const StmtNode& stmt) {
+        if (stmt.kind == "var") {
+            if (stmt.expr) {
+                emitExpr(*stmt.expr);
+                store(stmt.name);
+            }
+            return;
+        }
+        if (stmt.kind == "assign") {
+            emitExpr(*stmt.expr);
+            store(stmt.name);
+            return;
+        }
+        if (stmt.kind == "return") {
+            emitExpr(*stmt.expr);
+            out_ << "  jmp " << returnLabel_ << "\n";
+            return;
+        }
+        if (stmt.kind == "if") {
+            std::string elseLabel = nextLabel(".Lelse");
+            std::string endLabel = nextLabel(".Lendif");
+            emitExpr(*stmt.condition);
+            out_ << "  cmp rax, 0\n";
+            out_ << "  je " << elseLabel << "\n";
+            emitStatements(stmt.thenBody);
+            out_ << "  jmp " << endLabel << "\n";
+            out_ << elseLabel << ":\n";
+            emitStatements(stmt.elseBody);
+            out_ << endLabel << ":\n";
+            return;
+        }
+        if (stmt.kind == "while") {
+            std::string beginLabel = nextLabel(".Lwhile");
+            std::string endLabel = nextLabel(".Lendwhile");
+            out_ << beginLabel << ":\n";
+            emitExpr(*stmt.condition);
+            out_ << "  cmp rax, 0\n";
+            out_ << "  je " << endLabel << "\n";
+            emitStatements(stmt.thenBody);
+            out_ << "  jmp " << beginLabel << "\n";
+            out_ << endLabel << ":\n";
+            return;
+        }
+        throw std::runtime_error("unknown statement kind: " + stmt.kind);
+    }
+
+    void emitExpr(const ExprNode& expr) {
+        if (expr.kind == "number") {
+            out_ << "  mov rax, " << expr.value << "\n";
+            return;
+        }
+        if (expr.kind == "variable") {
+            load(expr.value);
+            return;
+        }
+        emitExpr(*expr.left);
+        out_ << "  push rax\n";
+        emitExpr(*expr.right);
+        out_ << "  mov rdi, rax\n";
+        out_ << "  pop rax\n";
+        if (expr.value == "+") out_ << "  add rax, rdi\n";
+        else if (expr.value == "-") out_ << "  sub rax, rdi\n";
+        else if (expr.value == "*") out_ << "  imul rax, rdi\n";
+        else if (expr.value == "/") { out_ << "  cqo\n"; out_ << "  idiv rdi\n"; }
+        else if (expr.value == "%") { out_ << "  cqo\n"; out_ << "  idiv rdi\n"; out_ << "  mov rax, rdx\n"; }
+        else emitComparison(expr.value);
+    }
+
+    void emitComparison(const std::string& op) {
+        out_ << "  cmp rax, rdi\n";
+        if (op == "==") out_ << "  sete al\n";
+        else if (op == "!=") out_ << "  setne al\n";
+        else if (op == "<") out_ << "  setl al\n";
+        else if (op == "<=") out_ << "  setle al\n";
+        else if (op == ">") out_ << "  setg al\n";
+        else if (op == ">=") out_ << "  setge al\n";
+        else throw std::runtime_error("unknown operator: " + op);
+        out_ << "  movzx rax, al\n";
+    }
+
+    void load(const std::string& name) {
+        out_ << "  mov rax, QWORD PTR [rbp-" << offset(name) << "]\n";
+    }
+    void store(const std::string& name) {
+        out_ << "  mov QWORD PTR [rbp-" << offset(name) << "], rax\n";
+    }
+    int offset(const std::string& name) const {
+        auto it = locals_.find(name);
+        if (it == locals_.end()) throw std::runtime_error("undeclared variable: " + name);
+        return it->second;
+    }
+    std::string nextLabel(const std::string& base) { return base + std::to_string(labelId_++); }
+
+    std::ostringstream out_;
+    std::map<std::string, int> locals_;
+    int stackSize_ = 0;
+    int labelId_ = 0;
+    const std::string returnLabel_ = ".Lreturn";
+};
+
+std::string generateAssembly(const ProgramNode& program) {
+    return Generator().generate(program);
 }
 
-void semant(astnode* root) {
-
-	int i = 0;
-	astnode* queuet[200];
-	int popt = 0;
-	int pusht = 0;
-	memset(queuet, NULL, 200*sizeof(astnode*));
-	strcpy(Res, "0");
-	while (root != NULL) {
-		i = 0;
-		while (root->children[i] != NULL) {
-			queuet[pusht] = root->children[i];
-			pusht++;
-			i++;
-		}
-		if (strcmp(root->name, "SubProg") == 0) {
-			semant(root->children[1]);
-			return;
-		}
-		else if (strcmp(root->name, "CompState") == 0) {
-			semant(root->children[1]);
-			return;
-		}
-		else if (strcmp(root->name, "StateList") == 0) {
-			semant(root->children[0]);
-			if(root->children[1]!=NULL)
-				if (strcmp(root->children[1]->name, ";") == 0) {
-					semant(root->children[2]);
-				}
-			return;
-		}
-		else if (strcmp(root->name, "AssignState") == 0) {
-			if(root->children[1]!=NULL&& root->children[2]!=NULL)
-				if (root->children[1]->id == ':' && root->children[2]->id == '=') {
-					semant(root->children[1]);
-				}
-			return;
-		}
-		else if (strcmp(root->name, "IBT") == 0) {
-			char res[20];
-			int oder = 0;
-			int notoder = 0;
-			char tc[20] = { "0" };
-			char fc[20] = { "0" };
-			notoder = genoder;
-			semant(root->children[0]);
-			itoa(genoder, res, 10);
-			oder = genoder;
-			strcpy(gen[genoder - 2].result, res);
-			semant(root->bother);
-			if (root->bother->bother != NULL)
-				itoa(genoder + 1, res, 10);
-			else
-				itoa(genoder, res, 10);
-			strcpy(gen[oder - 1].result, res);
-
-			if (notflag == 1) {
-				strcpy(tc, gen[notoder].result);
-				strcpy(fc, gen[notoder + 1].result);
-				strcpy(gen[notoder].result, fc);
-				strcpy(gen[notoder + 1].result, tc);
-				notflag = 0;
-			}
-			
-			if (root->bother->bother != NULL)
-			{
-				gen[genoder].No = genoder;
-				strcpy(gen[genoder].op, "j");
-				strcpy(gen[genoder].opNo1, "-1");
-				strcpy(gen[genoder].opNo2, "-1");
-				strcpy(gen[genoder].result, "0");
-				oder = genoder;
-				genoder++;
-				root = root->bother->bother->bother;
-				Notmp++;
-				semant(root);
-				itoa(genoder, gen[oder].result, 10);
-			}
-				return;
-		}
-		else if (strcmp(root->name, "ForLoop2") == 0) {
-			int oder;
-			oder = genoder;
-			semant(root->children[0]);
-			gen[genoder].No = genoder;
-			strcpy(gen[genoder].op, "j<");
-			strcpy(gen[genoder].opNo1, gen[oder].result);
-			semant(root->children[2]);
-			strcpy(gen[genoder].opNo2, Res);
-			itoa(genoder+2, gen[genoder].result, 10);
-			Notmp++;
-			genoder++;
-			gen[genoder].No = genoder;
-			strcpy(gen[genoder].op, "j");
-			strcpy(gen[genoder].opNo1, "-1");
-			strcpy(gen[genoder].opNo2, "-1");
-			strcpy(gen[genoder].result, "0");
-			Notmp++;
-			genoder++;
-			semant(root->bother->bother);
-			gen[genoder].No = genoder;
-			strcpy(gen[genoder].op, "j");
-			strcpy(gen[genoder].opNo1, "-1");
-			strcpy(gen[genoder].opNo2, "-1");
-			itoa(oder + 1, gen[genoder].result, 10);
-			Notmp++;
-			genoder++;
-			itoa(genoder, gen[oder + 2].result, 10);
-			return;
-		}
-		else if (strcmp(root->name, "WBD") == 0) {
-			char res[20];
-			int oder = 0;
-			int notoder = 0;
-			char tc[20] = { "0" };
-			char fc[20] = { "0" };
-			notoder = genoder;
-			semant(root->children[1]);
-			itoa(genoder, res, 10);
-			oder = genoder;
-			strcpy(gen[genoder - 2].result, res);
-			
-			if (notflag == 1) {
-				strcpy(tc, gen[notoder].result);
-				strcpy(fc, gen[notoder + 1].result);
-				strcpy(gen[notoder].result, fc);
-				strcpy(gen[notoder + 1].result, tc);
-				notflag = 0;
-			}
-			semant(root->bother);
-			gen[genoder].No = genoder;
-			strcpy(gen[genoder].op, "j");
-			strcpy(gen[genoder].opNo1, "-1");
-			strcpy(gen[genoder].opNo2, "-1");
-			itoa(oder-2, gen[genoder].result, 10);
-			Notmp++;
-			genoder++;	
-			itoa(genoder, res, 10);
- 			strcpy(gen[oder - 1].result, res);
-			return;
-		}
-		else if (strcmp(root->name, "if") == 0) {
-			semant(root->bother);
-			return;
-		}
-		else if (strcmp(root->name, "BootTerm") == 0) {
-			semant(root->children[1]);
-			if (strcmp(root->bother->name, "and") == 0 || strcmp(root->bother->name, "or") == 0)
-				semant(root->bother);
-			return;
-		}
-		else if (strcmp(root->name, "Expr") == 0) {
-			if (root->children[1] != NULL) {
-				if (root->children[1]->id == '+' || root->children[1]->id == '-') {
-					semant(root->children[1]);
-					return;
-				}
-			}
-		}
-		else if (strcmp(root->name, "and") == 0 || strcmp(root->name, "or") == 0) {
-			int oder;
-			oder = genoder;
-			semant(root->bother);
-			if (strcmp(root->name, "and") == 0) {
-				itoa(oder, gen[oder - 2].result, 10);
-				itoa(oder + 1, gen[oder - 1].result, 10);
-			}
-			else if (strcmp(root->name, "or") == 0) {
-
-				itoa(genoder, gen[oder - 2].result, 10);
-				itoa(oder, gen[oder - 1].result, 10);
-			}
-			return;
-		}
-		else if (strcmp(root->name, "not") == 0) {
-			notflag = 1;
-			semant(root->bother);
-			return;
-		}
-		else if (strcmp(root->name, "Rop") == 0) {
-			int no;
-			char op[30] = { "j" };
-			Notmp++;
-			no = Notmp;
-			if (root->children[0] != NULL)
-				strcat(op, root->children[0]->name);
-			strcpy(gen[Notmp].op, op);
-			semant(root->pro);
-			strcpy(gen[no].opNo1, Res);
-			semant(root->bother);
-			strcpy(gen[no].opNo2, Res);
-			gen[no].No = genoder;
-			itoa(genoder, op, 10);
-			strcpy(Res, op);
-			genoder++;
-			Notmp++;
-			strcpy(gen[no + 1].op, "j");
-			strcpy(gen[no + 1].opNo1, "-1");
-			strcpy(gen[no + 1].opNo2, "-1");
-			gen[no + 1].No = genoder;
-			genoder++;
-			return;
-		}
-		else if (root->id == '+') {
-			int no;
-			Notmp++;
-			no = Notmp;
-			strcpy(gen[Notmp].op, "+");
-			semant(root->pro);
-			strcpy(gen[no].opNo1, Res);
-			semant(root->bother);
-			strcpy(gen[no].opNo2, Res);
-			itoa(t, T, 10);
-			strcpy(tmp, "T");
-			strcat(tmp, T);
-			t++;
-			strcpy(gen[no].result, tmp);
-			strcpy(Res, tmp);
-			gen[no].No = genoder;
-			genoder++;
-			return;
-		}
-		else if (root->id == ':' && root->bother->id == '=') {
-			if (strcmp(root->pro->name, "Iden") == 0) {
-				int no;
-				Notmp++;
-				no = Notmp;
-
-				strcpy(gen[Notmp].op, ":=");
-				strcpy(gen[Notmp].result, root->pro->children[0]->name);
-				semant(root->bother->bother);
-				strcpy(gen[no].opNo1, Res);
-				gen[no].No = genoder;
-				genoder++;
-				return;
-			}
-		}
-		else if (root->id == '-') {
-			int no;
-			Notmp++;
-			no = Notmp;
-			strcpy(gen[Notmp].op, "-");
-			semant(root->pro);
-			strcpy(gen[no].opNo1, Res);
-			semant(root->bother);
-			strcpy(gen[no].opNo2, Res);
-			strcpy(tmp, "T");
-			itoa(t, T, 10);
-			strcat(tmp, T);
-			t++;
-			strcpy(gen[no].result, tmp);
-			strcpy(Res, tmp);
-			gen[no].No = genoder;
-			genoder++;
-			return;
-		}
-		else if (root->id == '*') {
-			int no;
-			Notmp++;
-			no = Notmp;
-			strcpy(gen[Notmp].op, "*");
-			semant(root->pro);
-			strcpy(gen[no].opNo1, Res);
-			semant(root->bother);
-			strcpy(gen[no].opNo2, Res);
-			strcpy(tmp, "T");
-			itoa(t, T, 10);
-			strcat(tmp, T);
-			t++;
-			strcpy(gen[no].result, tmp);
-			strcpy(Res, tmp);
-			gen[no].No = genoder;
-			genoder++;
-			return;
-
-		}
-		else if (root->id == '/') {
-			int no;
-			Notmp++;
-			no = Notmp;
-			strcpy(gen[Notmp].op, "/");
-			semant(root->pro);
-			strcpy(gen[no].opNo1, Res);
-			semant(root->bother);
-			strcpy(gen[no].opNo2, Res);
-			strcpy(tmp, "T");
-			itoa(t, T, 10);
-			strcat(tmp, T);
-			t++;
-			strcpy(gen[no].result, tmp);
-			strcpy(Res, tmp);
-			gen[no].No = genoder;
-			genoder++;
-			return;
-		}
-		
-		else if (strcmp(root->name, "Iden") == 0) {
-			if (root->children[0] != NULL)
-				strcpy(Res, root->children[0]->name);
-			//return;
-		}
-		else if (strcmp(root->name, "IntNo") == 0) {
-			if (root->children[0] != NULL)
-				strcpy(Res, root->children[0]->name);
-			//return;
-		}
-		else if (strcmp(root->name, "RealNo") == 0) {
-			if (root->children[0] != NULL)
-				strcpy(Res, root->children[0]->name);
-			//return;
-		}
-
-		root = queuet[popt];
-		popt++;
-	}
-
+CompileResult compileSource(const std::string& source) {
+    CompileResult result;
+    result.tokens = lexSource(source);
+    ProgramNode program = parseMiniC(result.tokens);
+    result.astDump = dumpAst(program);
+    result.assembly = generateAssembly(program);
+    return result;
 }
